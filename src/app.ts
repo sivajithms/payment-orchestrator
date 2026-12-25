@@ -1,20 +1,12 @@
 import { createHash } from "node:crypto";
 import express from "express";
 import { z } from "zod";
-import { prisma } from "./db.js";
-import { Prisma, type Payment } from "./generated/prisma/client.js";
+import { pool } from "./db.js";
 
 const createPaymentSchema = z.object({
   amount_minor: z.number().int().positive(),
   currency: z.string().length(3).toUpperCase(),
 });
-
-function serializePayment(payment: Payment) {
-  return {
-    ...payment,
-    amount_minor: payment.amount_minor.toString(),
-  };
-}
 
 export function createApp() {
   const app = express();
@@ -39,30 +31,23 @@ export function createApp() {
 
     // The UNIQUE constraint makes the database the referee, not application code.
     // Concurrent duplicates cannot both insert.
-    try {
-      const created = await prisma.payment.create({
-        data: {
-          idempotency_key: key,
-          request_hash: requestHash,
-          amount_minor: BigInt(amount_minor),
-          currency,
-        },
-      });
-      return res.status(201).json(serializePayment(created));
-    } catch (err) {
-      if (
-        !(
-          err instanceof Prisma.PrismaClientKnownRequestError &&
-          err.code === "P2002"
-        )
-      ) {
-        throw err;
-      }
+    const inserted = await pool.query(
+      `INSERT INTO payments (idempotency_key, request_hash, amount_minor, currency)
+       VALUES ($1, $2, $3, $4)
+       ON CONFLICT (idempotency_key) DO NOTHING
+       RETURNING *`,
+      [key, requestHash, amount_minor, currency],
+    );
+
+    if (inserted.rowCount === 1) {
+      return res.status(201).json(inserted.rows[0]);
     }
 
-    const payment = await prisma.payment.findUniqueOrThrow({
-      where: { idempotency_key: key },
-    });
+    const existing = await pool.query(
+      `SELECT * FROM payments WHERE idempotency_key = $1`,
+      [key],
+    );
+    const payment = existing.rows[0];
 
     if (payment.request_hash !== requestHash) {
       return res.status(422).json({
@@ -71,15 +56,15 @@ export function createApp() {
     }
 
     res.setHeader("Idempotent-Replayed", "true");
-    return res.status(200).json(serializePayment(payment));
+    return res.status(200).json(payment);
   });
 
   app.get("/payments/:id", async (req, res) => {
-    const payment = await prisma.payment.findUnique({
-      where: { id: req.params.id },
-    });
-    if (!payment) return res.status(404).json({ error: "not found" });
-    res.json(serializePayment(payment));
+    const { rows } = await pool.query(`SELECT * FROM payments WHERE id = $1`, [
+      req.params.id,
+    ]);
+    if (rows.length === 0) return res.status(404).json({ error: "not found" });
+    res.json(rows[0]);
   });
 
   return app;

@@ -3,7 +3,7 @@ import type { AddressInfo } from "node:net";
 import type { Server } from "node:http";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { createApp } from "../src/app.js";
-import { prisma } from "../src/db.js";
+import { pool } from "../src/db.js";
 
 let server: Server;
 let base: string;
@@ -15,7 +15,7 @@ beforeAll(async () => {
 
 afterAll(async () => {
   server.close();
-  await prisma.$disconnect();
+  await pool.end();
 });
 
 const post = (key: string, body: object) =>
@@ -39,8 +39,11 @@ describe("idempotency", () => {
     expect(responses.filter((r) => r.status === 200)).toHaveLength(49);
     expect(new Set(payments.map((p) => p.id)).size).toBe(1);
 
-    const n = await prisma.payment.count({ where: { idempotency_key: key } });
-    expect(n).toBe(1);
+    const { rows } = await pool.query(
+      `SELECT count(*)::int AS n FROM payments WHERE idempotency_key = $1`,
+      [key],
+    );
+    expect(rows[0].n).toBe(1);
   });
 
   it("rejects the same key with a different body", async () => {
