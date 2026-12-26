@@ -62,3 +62,18 @@ describe("idempotency", () => {
     expect(res.status).toBe(400);
   });
 });
+
+describe("audit trail", () => {
+  it("records a created event exactly once, even for duplicate requests", async () => {
+    const key = randomUUID();
+    const body = { amount_minor: 750, currency: "INR" };
+    const responses = await Promise.all(Array.from({ length: 20 }, () => post(key, body)));
+    const created = await responses.find((r) => r.status === 201)!.json();
+
+    const { rows } = await pool.query(
+      `SELECT from_status, to_status FROM payment_events WHERE payment_id = $1`,
+      [created.id],
+    );
+    expect(rows).toEqual([{ from_status: null, to_status: "created" }]);
+  });
+});

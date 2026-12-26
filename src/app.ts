@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import express from "express";
 import { z } from "zod";
 import { pool } from "./db.js";
+import { recordEvent } from "./payments.js";
 
 const createPaymentSchema = z.object({
   amount_minor: z.number().int().positive(),
@@ -30,17 +31,28 @@ export function createApp() {
       .digest("hex");
 
     // The UNIQUE constraint makes the database the referee, not application code.
-    // Concurrent duplicates cannot both insert.
-    const inserted = await pool.query(
-      `INSERT INTO payments (idempotency_key, request_hash, amount_minor, currency)
-       VALUES ($1, $2, $3, $4)
-       ON CONFLICT (idempotency_key) DO NOTHING
-       RETURNING *`,
-      [key, requestHash, amount_minor, currency],
-    );
-
-    if (inserted.rowCount === 1) {
-      return res.status(201).json(inserted.rows[0]);
+    // The payment and its first event are written in one transaction.
+    const client = await pool.connect();
+    try {
+      await client.query("BEGIN");
+      const inserted = await client.query(
+        `INSERT INTO payments (idempotency_key, request_hash, amount_minor, currency)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT (idempotency_key) DO NOTHING
+         RETURNING *`,
+        [key, requestHash, amount_minor, currency],
+      );
+      if (inserted.rowCount === 1) {
+        await recordEvent(client, inserted.rows[0].id, null, "created");
+        await client.query("COMMIT");
+        return res.status(201).json(inserted.rows[0]);
+      }
+      await client.query("COMMIT");
+    } catch (err) {
+      await client.query("ROLLBACK");
+      throw err;
+    } finally {
+      client.release();
     }
 
     const existing = await pool.query(
@@ -57,6 +69,15 @@ export function createApp() {
 
     res.setHeader("Idempotent-Replayed", "true");
     return res.status(200).json(payment);
+  });
+
+  app.get("/payments/:id/events", async (req, res) => {
+    const { rows } = await pool.query(
+      `SELECT from_status, to_status, reason, created_at
+       FROM payment_events WHERE payment_id = $1 ORDER BY id`,
+      [req.params.id],
+    );
+    res.json(rows);
   });
 
   app.get("/payments/:id", async (req, res) => {
