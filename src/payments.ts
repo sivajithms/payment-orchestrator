@@ -1,5 +1,6 @@
 import type { PoolClient } from "pg";
 import { pool } from "./db.js";
+import { enqueue } from "./outbox.js";
 
 export type PaymentStatus =
   | "created"
@@ -68,6 +69,7 @@ export async function transition(
     if (rows.length === 0) throw new StateConflictError(id, from);
 
     await recordEvent(client, id, from, to, reason);
+    await enqueue(client, id, `payment.${to}`, { paymentId: id, from, to });
     await client.query("COMMIT");
     return rows[0];
   } catch (err) {

@@ -3,6 +3,7 @@ import express from "express";
 import { z } from "zod";
 import { pool } from "./db.js";
 import { recordEvent } from "./payments.js";
+import { enqueue } from "./outbox.js";
 
 const createPaymentSchema = z.object({
   amount_minor: z.number().int().positive(),
@@ -44,6 +45,11 @@ export function createApp() {
       );
       if (inserted.rowCount === 1) {
         await recordEvent(client, inserted.rows[0].id, null, "created");
+        await enqueue(client, inserted.rows[0].id, "payment.created", {
+          paymentId: inserted.rows[0].id,
+          from: null,
+          to: "created",
+        });
         await client.query("COMMIT");
         return res.status(201).json(inserted.rows[0]);
       }
@@ -86,6 +92,15 @@ export function createApp() {
     ]);
     if (rows.length === 0) return res.status(404).json({ error: "not found" });
     res.json(rows[0]);
+  });
+
+  app.get("/payments/:id/attempts", async (req, res) => {
+    const { rows } = await pool.query(
+      `SELECT provider, outcome, error, latency_ms, created_at
+       FROM payment_attempts WHERE payment_id = $1 ORDER BY id`,
+      [req.params.id],
+    );
+    res.json(rows);
   });
 
   return app;
